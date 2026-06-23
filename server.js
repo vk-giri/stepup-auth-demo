@@ -70,7 +70,7 @@ function buildAuthorizeUrl({ session, stepUp = false }) {
 
   if (stepUp) {
     params.set('acr_values', STEPUP_ACR);
-    // params.set('prompt', "login");
+    params.set('prompt', "login");
   }
 
   return `${AUTHZ_URL}?${params.toString()}`;
@@ -162,7 +162,7 @@ function renderHome({ idClaims, accessClaims, successAmount = null }) {
 
 <div class="panel">
   <h2>Transfer</h2>
-  <form class="transfer-form" method="POST" action="/transfer">
+  <form class="transfer-form" id="transferForm" method="POST" action="/transfer">
     <input class="amount-input" type="number" name="amount" placeholder="Amount" min="0.01" step="0.01" required>
     <button class="btn" type="submit">Submit</button>
   </form>
@@ -177,17 +177,69 @@ function renderHome({ idClaims, accessClaims, successAmount = null }) {
   <h2>Access Token (decoded)</h2>
   <pre>${escapeHtml(JSON.stringify(accessClaims, null, 2))}</pre>
 </div>
-${successAmount != null ? `
-<div class="modal-overlay" id="successModal">
+
+<div class="modal-overlay" id="successModal"${successAmount != null ? ' style="display:flex"' : ''}>
   <div class="modal">
     <div class="modal-icon">&#10003;</div>
     <h2>Transfer Successful</h2>
-    <p>$${escapeHtml(String(successAmount))} has been transferred.</p>
+    <p id="modalAmount">${successAmount != null ? '$' + escapeHtml(String(successAmount)) : ''}</p>
     <button class="btn" onclick="document.getElementById('successModal').style.display='none'">Done</button>
   </div>
-</div>` : ''}
+</div>
+
+<script>
+document.getElementById('transferForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const amount = e.target.amount.value;
+
+  const res = await fetch('/transfer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ amount }),
+  });
+  if (!res.ok) return;
+  const data = await res.json();
+
+  if (!data.stepup) {
+    showSuccess(amount);
+    return;
+  }
+
+  const popup = window.open(data.url, 'stepup', 'width=480,height=640,popup=yes');
+  if (!popup) {
+    location.href = data.url;
+    return;
+  }
+
+  window.addEventListener('message', function handler(e) {
+    if (e.origin !== location.origin || e.data?.type !== 'stepup-done') return;
+    window.removeEventListener('message', handler);
+    fetch('/transfer/confirm', { headers: { Accept: 'application/json' } })
+      .then(r => r.json())
+      .then(d => showSuccess(d.amount));
+  });
+});
+
+function showSuccess(amount) {
+  document.getElementById('modalAmount').textContent = '$' + amount;
+  document.getElementById('successModal').style.display = 'flex';
+}
+</script>
 `,
   });
+}
+
+function renderPopupClose() {
+  return `<!doctype html>
+<html><head><meta charset="utf-8"><title>Step-up complete</title></head>
+<body><script>
+  if (window.opener) {
+    window.opener.postMessage({ type: 'stepup-done' }, location.origin);
+    window.close();
+  } else {
+    location.href = '/transfer/confirm';
+  }
+<\/script></body></html>`;
 }
 
 function renderError(message, detail) {
@@ -225,17 +277,16 @@ app.get('/login', (req, res) => {
 });
 
 app.post('/transfer', (req, res) => {
-  if (!req.session.access_token) return res.redirect('/login');
+  if (!req.session.access_token) return res.status(401).json({ error: 'not logged in' });
 
   const amount = parseFloat(req.body.amount);
-  if (!amount || amount <= 0) return res.redirect('/');
+  if (!amount || amount <= 0) return res.status(400).json({ error: 'invalid amount' });
 
   req.session.pendingAmount = amount;
-
-  const accessClaims = decodeJwt(req.session.access_token);
-  if (accessClaims?.acr !== STEPUP_ACR) return triggerStepUp(req, res, '/transfer/confirm');
-
-  res.redirect('/transfer/confirm');
+  req.session.isPopupFlow = true;
+  
+  const url = buildAuthorizeUrl({ session: req.session, stepUp: true });
+  res.json({ stepup: true, url });
 });
 
 app.get('/transfer/confirm', (req, res) => {
@@ -247,6 +298,10 @@ app.get('/transfer/confirm', (req, res) => {
   const amount = req.session.pendingAmount;
   delete req.session.pendingAmount;
   if (!amount) return res.redirect('/');
+
+  if (req.headers.accept?.includes('application/json')) {
+    return res.json({ amount });
+  }
 
   const idClaims = decodeJwt(req.session.id_token);
   res.send(renderHome({ idClaims, accessClaims, successAmount: amount }));
@@ -274,6 +329,11 @@ app.get('/callback', async (req, res) => {
 
     delete req.session.oauthState;
     delete req.session.oauthNonce;
+
+    const isPopup = req.session.isPopupFlow;
+    delete req.session.isPopupFlow;
+
+    if (isPopup) return res.send(renderPopupClose());
 
     const returnTo = req.session.pendingReturnTo;
     delete req.session.pendingReturnTo;
