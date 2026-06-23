@@ -28,6 +28,7 @@ const LOGOUT_URL = `${ISSUER}/v1/logout`;
 
 const app = express();
 app.use(express.static('public'));
+app.use(express.urlencoded({ extended: false }));
 app.use(session({
   secret: SESSION_SECRET,
   resave: false,
@@ -69,6 +70,7 @@ function buildAuthorizeUrl({ session, stepUp = false }) {
 
   if (stepUp) {
     params.set('acr_values', STEPUP_ACR);
+    // params.set('prompt', "login");
   }
 
   return `${AUTHZ_URL}?${params.toString()}`;
@@ -139,14 +141,13 @@ function renderLoggedOut() {
   <p>Click below to start the OIDC authorization-code flow.</p>
   <a class="btn" href="/login">Login with Okta</a>
 </div>
-<p class="muted">After you log in this page will display your decoded ID and access tokens, and a button that triggers a step-up (MFA) authentication via <code>acr_values=${escapeHtml(STEPUP_ACR)}</code>.</p>
+<p class="muted">After you log in you can submit a transfer — step-up MFA (<code>acr_values=${escapeHtml(STEPUP_ACR)}</code>) is required before it completes.</p>
 `,
   });
 }
 
-function renderHome({ idClaims, accessClaims }) {
+function renderHome({ idClaims, accessClaims, successAmount = null }) {
   const acr = accessClaims?.acr;
-  const isElevated = acr === STEPUP_ACR;
 
   return layout({
     title: 'Okta Step-Up Auth Demo',
@@ -160,13 +161,11 @@ function renderHome({ idClaims, accessClaims }) {
 </header>
 
 <div class="panel">
-  <h2>Step 1 — You are authenticated</h2>
-  <p class="muted">Below are the decoded tokens Okta returned. The <code>acr</code> claim on the <strong>access token</strong> is what the resource server uses to decide whether to grant access.</p>
-  ${isElevated
-    ? `<div class="callout">This access token already has elevated assurance (<code>${escapeHtml(STEPUP_ACR)}</code>). The sensitive page won't re-prompt for MFA until you log out.</div>`
-    : `<div class="callout warn">This access token is single-factor. Clicking the button below will redirect to Okta with <code>acr_values=${escapeHtml(STEPUP_ACR)}</code> and your authentication policy will enforce MFA.</div>`
-  }
-  <a class="btn" href="/sensitive">Show sensitive resource ${isElevated ? '' : '(requires 2FA)'}</a>
+  <h2>Transfer</h2>
+  <form class="transfer-form" method="POST" action="/transfer">
+    <input class="amount-input" type="number" name="amount" placeholder="Amount" min="0.01" step="0.01" required>
+    <button class="btn" type="submit">Submit</button>
+  </form>
 </div>
 
 <div class="panel">
@@ -178,36 +177,15 @@ function renderHome({ idClaims, accessClaims }) {
   <h2>Access Token (decoded)</h2>
   <pre>${escapeHtml(JSON.stringify(accessClaims, null, 2))}</pre>
 </div>
-`,
-  });
-}
-
-function renderSensitive({ idClaims, accessClaims }) {
-  return layout({
-    title: 'Sensitive Resource — Okta Step-Up Auth Demo',
-    body: `
-<header>
-  <h1>Sensitive Resource</h1>
-  <div class="row">
-    ${acrBadge(accessClaims?.acr)}
-    <a class="btn secondary" href="/">Back</a>
-    <a class="btn secondary" href="/logout">Logout</a>
+${successAmount != null ? `
+<div class="modal-overlay" id="successModal">
+  <div class="modal">
+    <div class="modal-icon">&#10003;</div>
+    <h2>Transfer Successful</h2>
+    <p>$${escapeHtml(String(successAmount))} has been transferred.</p>
+    <button class="btn" onclick="document.getElementById('successModal').style.display='none'">Done</button>
   </div>
-</header>
-
-<div class="panel">
-  <div class="callout">Access granted. The access token's <code>acr</code> is <code>${escapeHtml(accessClaims?.acr || '')}</code>, which matches <code>STEPUP_ACR</code>.</div>
-</div>
-
-<div class="panel">
-  <h2>Updated Access Token (decoded)</h2>
-  <pre>${escapeHtml(JSON.stringify(accessClaims, null, 2))}</pre>
-</div>
-
-<div class="panel">
-  <h2>Updated ID Token (decoded)</h2>
-  <pre>${escapeHtml(JSON.stringify(idClaims, null, 2))}</pre>
-</div>
+</div>` : ''}
 `,
   });
 }
@@ -223,6 +201,11 @@ function renderError(message, detail) {
   <a class="btn secondary" href="/">Home</a>
 </div>`,
   });
+}
+
+function triggerStepUp(req, res, returnTo) {
+  req.session.pendingReturnTo = returnTo;
+  res.redirect(buildAuthorizeUrl({ session: req.session, stepUp: true }));
 }
 
 // --- routes ---
@@ -241,18 +224,32 @@ app.get('/login', (req, res) => {
   res.redirect(url);
 });
 
-app.get('/sensitive', (req, res) => {
+app.post('/transfer', (req, res) => {
+  if (!req.session.access_token) return res.redirect('/login');
+
+  const amount = parseFloat(req.body.amount);
+  if (!amount || amount <= 0) return res.redirect('/');
+
+  req.session.pendingAmount = amount;
+
+  const accessClaims = decodeJwt(req.session.access_token);
+  if (accessClaims?.acr !== STEPUP_ACR) return triggerStepUp(req, res, '/transfer/confirm');
+
+  res.redirect('/transfer/confirm');
+});
+
+app.get('/transfer/confirm', (req, res) => {
   if (!req.session.access_token) return res.redirect('/login');
 
   const accessClaims = decodeJwt(req.session.access_token);
-  if (accessClaims?.acr !== STEPUP_ACR) {
-    req.session.pendingReturnTo = '/sensitive';
-    const url = buildAuthorizeUrl({ session: req.session, stepUp: true });
-    return res.redirect(url);
-  }
+  if (accessClaims?.acr !== STEPUP_ACR) return triggerStepUp(req, res, '/transfer/confirm');
+
+  const amount = req.session.pendingAmount;
+  delete req.session.pendingAmount;
+  if (!amount) return res.redirect('/');
 
   const idClaims = decodeJwt(req.session.id_token);
-  res.send(renderSensitive({ idClaims, accessClaims }));
+  res.send(renderHome({ idClaims, accessClaims, successAmount: amount }));
 });
 
 app.get('/callback', async (req, res) => {
@@ -304,6 +301,4 @@ app.get('/logout', (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`stepup-auth-demo listening on http://localhost:${PORT}`);
-  console.log(`issuer: ${ISSUER}`);
-  console.log(`step-up acr: ${STEPUP_ACR}`);
 });

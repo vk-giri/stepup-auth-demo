@@ -1,7 +1,7 @@
 {
   "name": "stepup-auth-demo",
   "version": "1.0.0",
-  "description": "Okta step-up authentication demo (acr_values + authentication policy)",
+  "description": "Okta step-up authentication demo",
   "type": "module",
   "private": true,
   "engines": {
